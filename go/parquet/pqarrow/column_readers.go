@@ -17,9 +17,11 @@
 package pqarrow
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -29,6 +31,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/bitutil"
+	"github.com/apache/arrow/go/v17/arrow/compute"
 	"github.com/apache/arrow/go/v17/arrow/decimal128"
 	"github.com/apache/arrow/go/v17/arrow/decimal256"
 	"github.com/apache/arrow/go/v17/arrow/memory"
@@ -414,6 +417,14 @@ func (lr *listReader) BuildArray(lenBound int64) (*arrow.Chunked, error) {
 	}
 	defer item.Release()
 
+	if lr.field.Type.ID() == arrow.FIXED_SIZE_LIST {
+		itemArr := array.MakeFromData(item)
+		defer itemArr.Release()
+		offsetData := arrow.Int32Traits.CastFromBytes(offsetsBuffer.Bytes())
+		return lr.buildFixedSizeListArray(int(validityIO.Read), offsetData, validityBuffer,
+			validityIO.NullCount, itemArr)
+	}
+
 	buffers := []*memory.Buffer{nil, offsetsBuffer}
 	if validityIO.NullCount > 0 {
 		buffers[0] = validityBuffer
@@ -421,30 +432,184 @@ func (lr *listReader) BuildArray(lenBound int64) (*arrow.Chunked, error) {
 
 	data := array.NewData(lr.field.Type, int(validityIO.Read), buffers, []arrow.ArrayData{item}, int(validityIO.NullCount), 0)
 	defer data.Release()
-	if lr.field.Type.ID() == arrow.FIXED_SIZE_LIST {
-		defer data.Buffers()[1].Release()
-		listSize := lr.field.Type.(*arrow.FixedSizeListType).Len()
-		for x := 1; x < data.Len(); x++ {
-			size := offsetData[x] - offsetData[x-1]
-			if size != listSize {
-				return nil, fmt.Errorf("expected all lists to be of size=%d, but index %d had size=%d", listSize, x, size)
-			}
-		}
-		data.Buffers()[1] = nil
-	}
 	out := array.MakeFromData(data)
 	defer out.Release()
 	return arrow.NewChunked(lr.field.Type, []arrow.Array{out}), nil
 }
 
-// column reader logic for fixed size lists instead of variable length ones.
-type fixedSizeListReader struct {
-	listReader
+func (lr *listReader) buildFixedSizeListArray(length int, offsets []int32, validityBuffer *memory.Buffer,
+	nullCount int64, item arrow.Array) (*arrow.Chunked, error) {
+	listType := lr.field.Type.(*arrow.FixedSizeListType)
+	listSize := int(listType.Len())
+
+	if length < 0 {
+		return nil, fmt.Errorf("fixed-size list length must be non-negative, got %d", length)
+	}
+	if listSize < 0 {
+		return nil, fmt.Errorf("fixed-size list size must be non-negative, got %d", listSize)
+	}
+	if len(offsets) < length+1 {
+		return nil, fmt.Errorf("fixed-size list offsets length %d is less than expected %d", len(offsets), length+1)
+	}
+	if offsets[0] != 0 {
+		return nil, fmt.Errorf("fixed-size list first offset must be zero, got %d", offsets[0])
+	}
+	if int64(offsets[length]) != int64(item.Len()) {
+		return nil, fmt.Errorf("fixed-size list final offset %d does not match decoded child length %d",
+			offsets[length], item.Len())
+	}
+	if listSize > 0 && length > math.MaxInt/listSize {
+		return nil, fmt.Errorf("fixed-size list child array length overflow: length=%d, list_size=%d", length, listSize)
+	}
+
+	if nullCount == 0 {
+		for idx := 0; idx < length; idx++ {
+			if size := int64(offsets[idx+1]) - int64(offsets[idx]); size != int64(listSize) {
+				return nil, fmt.Errorf("expected all lists to be of size=%d, but index %d had size=%d", listSize, idx, size)
+			}
+		}
+		data := array.NewData(lr.field.Type, length, []*memory.Buffer{nil},
+			[]arrow.ArrayData{item.Data()}, 0, 0)
+		defer data.Release()
+		out := array.MakeFromData(data)
+		defer out.Release()
+		return arrow.NewChunked(lr.field.Type, []arrow.Array{out}), nil
+	}
+
+	if validityBuffer == nil {
+		return nil, fmt.Errorf("expected non-null validity bitmap when null_count=%d", nullCount)
+	}
+
+	validity := validityBuffer.Bytes()
+	runCount := 0
+	previousValid := false
+	for idx := 0; idx < length; idx++ {
+		valid := !lr.field.Nullable || bitutil.BitIsSet(validity, idx)
+		size := int64(offsets[idx+1]) - int64(offsets[idx])
+		if valid {
+			if size != int64(listSize) {
+				return nil, fmt.Errorf("expected all lists to be of size=%d, but index %d had size=%d", listSize, idx, size)
+			}
+		} else {
+			if size != 0 {
+				return nil, fmt.Errorf("null fixed-size list at index %d consumed %d child values", idx, size)
+			}
+		}
+		if idx == 0 || valid != previousValid {
+			runCount++
+		}
+		previousValid = valid
+	}
+
+	var (
+		child arrow.Array
+		err   error
+	)
+	if listSize == 0 || length == 0 {
+		child = array.MakeArrayOfNull(lr.rctx.mem, listType.Elem(), 0)
+	} else {
+		// For a small number of runs, concatenating slices avoids materializing
+		// indices. Once the run count is high, the temporary arrays dominate.
+		const minRunsForTake = 1024
+		if runCount >= minRunsForTake {
+			child, err = lr.buildFixedSizeListChildByTake(length, listSize, offsets, validity, nullCount, item)
+			if errors.Is(err, arrow.ErrNotImplemented) {
+				child, err = lr.buildFixedSizeListChildByConcat(length, listSize, runCount, offsets, validity, listType.Elem(), item)
+			}
+		} else {
+			child, err = lr.buildFixedSizeListChildByConcat(length, listSize, runCount, offsets, validity, listType.Elem(), item)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer child.Release()
+
+	buffers := []*memory.Buffer{validityBuffer}
+	data := array.NewData(lr.field.Type, length, buffers, []arrow.ArrayData{child.Data()}, int(nullCount), 0)
+	defer data.Release()
+	out := array.MakeFromData(data)
+	defer out.Release()
+	return arrow.NewChunked(lr.field.Type, []arrow.Array{out}), nil
+}
+
+func (lr *listReader) buildFixedSizeListChildByConcat(length, listSize, runCount int, offsets []int32,
+	validity []byte, elemType arrow.DataType, item arrow.Array) (arrow.Array, error) {
+	pieces := make([]arrow.Array, 0, runCount)
+	defer func() { releaseArrays(pieces) }()
+	for i := 0; i < length; {
+		valid := !lr.field.Nullable || bitutil.BitIsSet(validity, i)
+		end := i + 1
+		for end < length {
+			nextValid := !lr.field.Nullable || bitutil.BitIsSet(validity, end)
+			if nextValid != valid {
+				break
+			}
+			end++
+		}
+		if valid {
+			pieces = append(pieces, array.NewSlice(item, int64(offsets[i]), int64(offsets[end])))
+		} else {
+			pieces = append(pieces, array.MakeArrayOfNull(lr.rctx.mem, elemType, (end-i)*listSize))
+		}
+		i = end
+	}
+	if len(pieces) == 0 {
+		return array.MakeArrayOfNull(lr.rctx.mem, elemType, 0), nil
+	}
+	if len(pieces) == 1 {
+		pieces[0].Retain()
+		return pieces[0], nil
+	}
+	return array.Concatenate(pieces, lr.rctx.mem)
+}
+
+func (lr *listReader) buildFixedSizeListChildByTake(length, listSize int, offsets []int32,
+	validity []byte, nullCount int64, item arrow.Array) (arrow.Array, error) {
+	childLength := length * listSize
+	indicesBuffer := memory.NewResizableBuffer(lr.rctx.mem)
+	defer indicesBuffer.Release()
+	indicesBuffer.Resize(arrow.Int32Traits.BytesRequired(childLength))
+	indices := arrow.Int32Traits.CastFromBytes(indicesBuffer.Bytes())
+
+	indicesValidity := memory.NewResizableBuffer(lr.rctx.mem)
+	defer indicesValidity.Release()
+	indicesValidity.Resize(int(bitutil.BytesForBits(int64(childLength))))
+	clear(indicesValidity.Bytes())
+
+	for i := 0; i < length; {
+		valid := !lr.field.Nullable || bitutil.BitIsSet(validity, i)
+		end := i + 1
+		for end < length {
+			nextValid := !lr.field.Nullable || bitutil.BitIsSet(validity, end)
+			if nextValid != valid {
+				break
+			}
+			end++
+		}
+		if valid {
+			childStart := i * listSize
+			runChildLength := (end - i) * listSize
+			bitutil.SetBitsTo(indicesValidity.Bytes(), int64(childStart), int64(runChildLength), true)
+			for idx := 0; idx < runChildLength; idx++ {
+				indices[childStart+idx] = offsets[i] + int32(idx)
+			}
+		}
+		i = end
+	}
+
+	indicesData := array.NewData(arrow.PrimitiveTypes.Int32, childLength,
+		[]*memory.Buffer{indicesValidity, indicesBuffer}, nil, int(nullCount)*listSize, 0)
+	defer indicesData.Release()
+	indicesArr := array.NewInt32Data(indicesData)
+	defer indicesArr.Release()
+
+	ctx := compute.WithAllocator(context.Background(), lr.rctx.mem)
+	return compute.TakeArrayOpts(ctx, item, indicesArr, compute.TakeOptions{BoundsCheck: false})
 }
 
 func newFixedSizeListReader(rctx *readerCtx, field *arrow.Field, info file.LevelInfo, childRdr *ColumnReader, props ArrowReadProperties) *ColumnReader {
-	childRdr.Retain()
-	return &ColumnReader{&fixedSizeListReader{listReader{rctx, field, info, childRdr, props, 1}}}
+	return newListReader(rctx, field, info, childRdr, props)
 }
 
 // helper function to combine chunks into a single array.
