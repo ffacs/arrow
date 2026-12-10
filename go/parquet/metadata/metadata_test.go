@@ -379,3 +379,9 @@ func TestCheckBadDecimalStats(t *testing.T) {
 	assert.False(t, version2.HasCorrectStatistics(parquet.Types.FixedLenByteArray, schema.NewDecimalLogicalType(5, 0), stats, schema.SortSIGNED))
 	assert.True(t, version3.HasCorrectStatistics(parquet.Types.FixedLenByteArray, schema.NewDecimalLogicalType(5, 0), stats, schema.SortSIGNED))
 }
+
+func TestNewFileCryptoMetaDataRejectsUnsupportedAlgorithm(t *testing.T) {
+	// Empty EncryptionAlgorithm union on wire (field 1: struct = STOP).
+	_, err := metadata.NewFileCryptoMetaData([]byte{0x1c, 0x00, 0x00})
+	require.ErrorContains(t, err, "unsupported or missing encryption algorithm")
+}

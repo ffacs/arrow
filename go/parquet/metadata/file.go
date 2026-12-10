@@ -19,6 +19,7 @@ package metadata
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -502,6 +503,13 @@ func NewFileCryptoMetaData(metadata []byte) (ret FileCryptoMetadata, err error) 
 	ret.metadata = format.NewFileCryptoMetaData()
 	var remain uint64
 	remain, err = thrift.DeserializeThrift(ret.metadata, metadata)
+	if err != nil {
+		return ret, err
+	}
+	enc := ret.metadata.GetEncryptionAlgorithm()
+	if enc == nil || (!enc.IsSetAES_GCM_V1() && !enc.IsSetAES_GCM_CTR_V1()) {
+		return FileCryptoMetadata{}, errors.New("parquet: unsupported or missing encryption algorithm")
+	}
 	ret.cryptoMetadataLen = uint32(uint64(len(metadata)) - remain)
 	return
 }
@@ -517,7 +525,7 @@ func (fc FileCryptoMetadata) WriteTo(w io.Writer) (int64, error) {
 func (fc FileCryptoMetadata) Len() int { return int(fc.cryptoMetadataLen) }
 
 func (fc FileCryptoMetadata) KeyMetadata() []byte {
-	return fc.metadata.KeyMetadata
+	return fc.metadata.GetKeyMetadata()
 }
 
 // EncryptionAlgorithm constructs the object from the thrift instance of
